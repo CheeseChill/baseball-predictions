@@ -1,10 +1,10 @@
 {
   "meta": {
     "sport": "MLB",
-    "generated_at": "2026-11-29T20:12:49.630287+00:00",
+    "generated_at": "2026-12-01T01:25:36.943209+00:00",
     "model_version": "1.0.0",
     "season": "2026",
-    "notes": "picks_today.parquet not found — daily pipeline may not have run yet"
+    "notes": "MLB off-season"
   },
   "bets": []
 }
