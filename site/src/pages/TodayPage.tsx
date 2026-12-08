@@ -200,12 +200,19 @@ function GameDetail({ g, games, onBack }: { g: GameRecord; games: GameLogRow[]; 
 
   const gameOdds = useMemo(() => {
     if (!latestOdds) return []
-    const awayLast = awayFull.split(' ').slice(-1)[0]
-    const homeLast = homeFull.split(' ').slice(-1)[0]
+    const token = (name: string) => {
+      const parts = name.trim().toLowerCase().split(/\s+/)
+      if (parts.length >= 2 && parts[parts.length - 1] === 'sox') {
+        return parts.slice(-2).join(' ')
+      }
+      return parts[parts.length - 1] ?? ''
+    }
+    const awayTok = token(awayFull)
+    const homeTok = token(homeFull)
     return latestOdds.rows.filter(
       (r) =>
-        r.home_team.toLowerCase().includes(homeLast.toLowerCase()) ||
-        r.away_team.toLowerCase().includes(awayLast.toLowerCase()),
+        r.home_team.toLowerCase().includes(homeTok) &&
+        r.away_team.toLowerCase().includes(awayTok),
     )
   }, [latestOdds, awayFull, homeFull])
 
@@ -579,7 +586,8 @@ function GameDetail({ g, games, onBack }: { g: GameRecord; games: GameLogRow[]; 
                   <strong>📏 Run Line</strong>
                 </p>
                 <Metric label="Spread" value={String(ctx.espn_odds.details)} />
-                <Metric label="Home spread odds" value={String(ctx.espn_odds.spread_home)} />
+                <Metric label={`${awayFull} (${g.predictions ? (g.predictions.home_favorite ? '+1.5' : '-1.5') : 'away'})`} value={String(ctx.espn_odds.spread_away)} />
+                <Metric label={`${homeFull} (${g.predictions ? (g.predictions.home_favorite ? '-1.5' : '+1.5') : 'home'})`} value={String(ctx.espn_odds.spread_home)} />
               </div>,
               <div key="ou">
                 <p>
@@ -598,6 +606,76 @@ function GameDetail({ g, games, onBack }: { g: GameRecord; games: GameLogRow[]; 
         <Alert kind="info">
           No ESPN odds found for this game yet. Odds typically open 1–2 days before game time.
         </Alert>
+      )}
+
+      {/* Run-distribution model predictions */}
+      {g.predictions && (
+        <div>
+          <hr className="divider" />
+          <h3>🤖 Model Predictions (Unified Run-Distribution)</h3>
+          <p>
+            <small>
+              Projected runs: <strong>{awayFull}</strong> {g.predictions.mu_away.toFixed(2)} –{' '}
+              <strong>{homeFull}</strong> {g.predictions.mu_home.toFixed(2)} (Expected total:{' '}
+              {g.predictions.expected_total.toFixed(2)})
+            </small>
+          </p>
+          <Columns ratios={[1, 1, 1]}>
+            {[
+              <div key="pred-ml">
+                <p>
+                  <strong>💵 Moneyline</strong>
+                </p>
+                <Metric
+                  label={`${awayFull} Win %`}
+                  value={pct(g.predictions.away_win_prob, 1)}
+                  delta={g.predictions.ml_edge_away !== null ? `Edge ${(g.predictions.ml_edge_away * 100).toFixed(1)}%` : undefined}
+                  deltaClass={g.predictions.ml_edge_away !== null && g.predictions.ml_edge_away > 0 ? 'up' : 'neutral'}
+                />
+                <Metric
+                  label={`${homeFull} Win %`}
+                  value={pct(g.predictions.home_win_prob, 1)}
+                  delta={g.predictions.ml_edge_home !== null ? `Edge ${(g.predictions.ml_edge_home * 100).toFixed(1)}%` : undefined}
+                  deltaClass={g.predictions.ml_edge_home !== null && g.predictions.ml_edge_home > 0 ? 'up' : 'neutral'}
+                />
+              </div>,
+              <div key="pred-rl">
+                <p>
+                  <strong>📏 Run Line</strong>
+                </p>
+                <Metric
+                  label={`${awayFull} ${g.predictions.home_favorite ? '+1.5' : '-1.5'}`}
+                  value={pct(g.predictions.away_cover_prob, 1)}
+                  delta={g.predictions.rl_edge_away !== null ? `Edge ${(g.predictions.rl_edge_away * 100).toFixed(1)}%` : undefined}
+                  deltaClass={g.predictions.rl_edge_away !== null && g.predictions.rl_edge_away > 0 ? 'up' : 'neutral'}
+                />
+                <Metric
+                  label={`${homeFull} ${g.predictions.home_favorite ? '-1.5' : '+1.5'}`}
+                  value={pct(g.predictions.home_cover_prob, 1)}
+                  delta={g.predictions.rl_edge_home !== null ? `Edge ${(g.predictions.rl_edge_home * 100).toFixed(1)}%` : undefined}
+                  deltaClass={g.predictions.rl_edge_home !== null && g.predictions.rl_edge_home > 0 ? 'up' : 'neutral'}
+                />
+              </div>,
+              <div key="pred-ou">
+                <p>
+                  <strong>📊 Over/Under ({g.predictions.posted_total ?? g.predictions.expected_total.toFixed(1)})</strong>
+                </p>
+                <Metric
+                  label="Over"
+                  value={pct(g.predictions.over_prob, 1)}
+                  delta={g.predictions.over_edge !== null ? `Edge ${(g.predictions.over_edge * 100).toFixed(1)}%` : undefined}
+                  deltaClass={g.predictions.over_edge !== null && g.predictions.over_edge > 0 ? 'up' : 'neutral'}
+                />
+                <Metric
+                  label="Under"
+                  value={pct(g.predictions.under_prob, 1)}
+                  delta={g.predictions.under_edge !== null ? `Edge ${(g.predictions.under_edge * 100).toFixed(1)}%` : undefined}
+                  deltaClass={g.predictions.under_edge !== null && g.predictions.under_edge > 0 ? 'up' : 'neutral'}
+                />
+              </div>,
+            ]}
+          </Columns>
+        </div>
       )}
 
       <hr className="divider" />

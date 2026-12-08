@@ -112,6 +112,7 @@ export interface EspnOdds {
   ml_home: string
   spread_home: string
   spread_away: string
+  spread?: number | null
   details: string
   over_under: string
   over_odds: string
@@ -144,6 +145,26 @@ export interface GameContext {
   weather: WeatherData | null
 }
 
+export interface GamePredictions {
+  mu_home: number
+  mu_away: number
+  expected_total: number
+  home_win_prob: number
+  away_win_prob: number
+  home_cover_prob: number
+  away_cover_prob: number
+  home_favorite: boolean
+  posted_total: number | null
+  over_prob: number
+  under_prob: number
+  ml_edge_home: number | null
+  ml_edge_away: number | null
+  rl_edge_home: number | null
+  rl_edge_away: number | null
+  over_edge: number | null
+  under_edge: number | null
+}
+
 export interface GameRecord {
   game_id: string
   away_name: string
@@ -157,6 +178,7 @@ export interface GameRecord {
   series_description: string
   away_score: number | null
   home_score: number | null
+  predictions?: GamePredictions | null
   context: GameContext | null
 }
 

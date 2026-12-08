@@ -27,10 +27,8 @@ _CUR_YEAR = _date.today().year
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from retrosheet import (
+    expanding_team_stats,
     load_gameinfo,
-    season_standings,
-    season_team_batting,
-    season_team_pitching,
 )
 from src.models.extra_features import (
     baserunning_features,
@@ -427,16 +425,23 @@ def _build_retrospective_model_features(
     # ── 1. Load raw game info ────────────────────────────────────────────────
     gi = load_gameinfo(min_year, max_year)
 
-    # ── 2. Season-level team stats ───────────────────────────────────────────
-    stnd = season_standings(min_year, max_year)[
-        ["season", "team", "WPct", "PythWPct", "RS_per_G", "RA_per_G", "RD_per_G"]
+    # ── 2. Point-in-time team stats (leak-free: only games BEFORE this one) ──
+    team_stats = expanding_team_stats(min_year, max_year)[
+        [
+            "gid",
+            "team",
+            "WPct",
+            "PythWPct",
+            "RS_per_G",
+            "RA_per_G",
+            "RD_per_G",
+            "ERA",
+            "WHIP",
+            "K9",
+            "BA",
+            "SLG",
+        ]
     ]
-    tpitch = season_team_pitching(min_year, max_year)[["season", "team", "ERA", "WHIP", "K9"]]
-    tbat = season_team_batting(min_year, max_year)[["season", "team", "BA", "SLG"]]
-
-    team_stats = stnd.merge(tpitch, on=["season", "team"], how="left").merge(
-        tbat, on=["season", "team"], how="left"
-    )
 
     # ── 3. Join home team stats ──────────────────────────────────────────────
     home_stats = team_stats.rename(
@@ -470,8 +475,8 @@ def _build_retrospective_model_features(
         }
     )
 
-    feat = gi.merge(home_stats, on=["season", "hometeam"], how="left").merge(
-        away_stats, on=["season", "visteam"], how="left"
+    feat = gi.merge(home_stats, on=["gid", "hometeam"], how="left").merge(
+        away_stats, on=["gid", "visteam"], how="left"
     )
 
     # ── 4. Differential features ─────────────────────────────────────────────
@@ -530,7 +535,7 @@ def _build_retrospective_model_features(
                 "def_efficiency": f"{side}_def_efficiency",
             }
         )
-        feat = feat.merge(tmp, on=["season", team_col], how="left")
+        feat = feat.merge(tmp, on=["gid", team_col], how="left")
 
     # 5.1 K/BB plate discipline
     _kb = kb_rate_features(min_year, max_year)
@@ -543,13 +548,13 @@ def _build_retrospective_model_features(
                 "K_BB_ratio": f"{side}_K_BB_ratio",
             }
         )
-        feat = feat.merge(tmp, on=["season", team_col], how="left")
+        feat = feat.merge(tmp, on=["gid", team_col], how="left")
 
     # 5.2 LOB per game
     _lob = lob_features(min_year, max_year)
     for side, team_col in (("home", "hometeam"), ("away", "visteam")):
         tmp = _lob.rename(columns={"team": team_col, "lob_per_g": f"{side}_lob_per_g"})
-        feat = feat.merge(tmp, on=["season", team_col], how="left")
+        feat = feat.merge(tmp, on=["gid", team_col], how="left")
 
     # 6.2 Weather interaction
     feat = feat.merge(weather_interaction_features(min_year, max_year), on="gid", how="left")
@@ -588,7 +593,7 @@ def _build_retrospective_model_features(
                 "sb_rate": f"{side}_sb_rate",
             }
         )
-        feat = feat.merge(tmp, on=["season", team_col], how="left")
+        feat = feat.merge(tmp, on=["gid", team_col], how="left")
 
     # 7.3 Bullpen workload & fatigue
     feat = feat.merge(bullpen_fatigue_features(min_year, max_year), on="gid", how="left")
@@ -614,7 +619,7 @@ def _build_retrospective_model_features(
                 "night_WPct": f"{side}_night_WPct",
             }
         )
-        feat = feat.merge(tmp, on=["season", team_col], how="left")
+        feat = feat.merge(tmp, on=["gid", team_col], how="left")
     # Fill with overall WPct when splits unavailable
     feat["home_day_WPct"] = feat["home_day_WPct"].fillna(feat["home_WPct"])
     feat["away_day_WPct"] = feat["away_day_WPct"].fillna(feat["away_WPct"])

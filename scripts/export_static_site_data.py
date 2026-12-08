@@ -212,6 +212,85 @@ def _baseball_date() -> dt.date:
     return dt.datetime.now(ET).date()
 
 
+def _parse_american_odds(val) -> int | None:
+    if val is None or val == "" or val == "—":
+        return None
+    try:
+        return int(float(str(val).replace("+", "").strip()))
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_home_favorite(espn: dict | None, home_win_prob: float) -> bool:
+    if espn:
+        spread_raw = espn.get("spread")
+        if spread_raw is not None:
+            try:
+                return float(spread_raw) < 0
+            except (TypeError, ValueError):
+                pass
+        ml_h = _parse_american_odds(espn.get("ml_home"))
+        ml_a = _parse_american_odds(espn.get("ml_away"))
+        if ml_h is not None and ml_a is not None:
+            return ml_h < ml_a
+        sh = _parse_american_odds(espn.get("spread_home"))
+        sa = _parse_american_odds(espn.get("spread_away"))
+        if sh is not None and sa is not None:
+            return sh > 0 and sa <= 0
+    return home_win_prob >= 0.5
+
+
+def _predict_today_games(games: list[dict], weather_by_gid: dict[str, dict]) -> dict[str, dict]:
+    """Run unified run-distribution model (Huong C) for today's games."""
+    if not games:
+        return {}
+    home_model = ROOT / "models" / "run_dist_home_xgb_v1.xgb.json"
+    away_model = ROOT / "models" / "run_dist_away_xgb_v1.xgb.json"
+    if not (home_model.exists() and away_model.exists()):
+        return {}
+    try:
+        import pandas as pd
+
+        from src.models.run_distribution_model import predict_game
+        from src.models.today_features import build_todays_features
+
+        sched = pd.DataFrame(
+            [
+                {
+                    "game_id": str(g.get("game_id", "")),
+                    "away_team": g.get("away_name", ""),
+                    "home_team": g.get("home_name", ""),
+                    "away_pitcher": g.get("away_probable_pitcher") or "TBD",
+                    "home_pitcher": g.get("home_probable_pitcher") or "TBD",
+                    "game_datetime": g.get("game_datetime", ""),
+                    "venue": g.get("venue_name", ""),
+                }
+                for g in games
+            ]
+        )
+        feats = build_todays_features(sched, weather_by_gid=weather_by_gid)
+        if feats.empty:
+            return {}
+        preds = predict_game(feats)
+        out: dict[str, dict] = {}
+        for _, row in preds.iterrows():
+            gid = str(row.get("game_id", ""))
+            if not gid:
+                continue
+            out[gid] = {
+                "mu_home": float(row["mu_home"]),
+                "mu_away": float(row["mu_away"]),
+                "expected_total": float(row["mu_home"] + row["mu_away"]),
+                "home_win_prob": float(row["pred_home_win_prob"]),
+                "home_cover_prob": float(row["pred_home_cover_prob"]),
+                "exp_over_prob": float(row["pred_over_prob"]),
+            }
+        return out
+    except Exception as exc:  # noqa: BLE001
+        print(f"    ! today predictions failed: {exc}")
+        return {}
+
+
 def export_today(skip_live: bool) -> None:
     """Schedule + per-game context — parity with pages/1_Today.py detail view."""
     from src.ingestion.live_context import (
@@ -338,6 +417,20 @@ def export_today(skip_live: bool) -> None:
         except Exception:  # noqa: BLE001
             return None
 
+    weather_by_gid: dict[str, dict] = {}
+    if not skip_live:
+        for g in games:
+            gid = str(g.get("game_id", ""))
+            game_date = g.get("game_date") or str(g.get("game_datetime", ""))[:10]
+            try:
+                w = fetch_forecast(g.get("venue_name", ""), game_date or "")
+                if w:
+                    weather_by_gid[gid] = w
+            except Exception:  # noqa: BLE001
+                pass
+
+    model_preds = _predict_today_games(games, weather_by_gid) if (games and not skip_live) else {}
+
     records = []
     for g in games:
         away_full = g.get("away_name", "Away")
@@ -346,30 +439,31 @@ def export_today(skip_live: bool) -> None:
         home_retro = MLB_TO_RETRO.get(home_full, home_full)
         game_date = g.get("game_date") or str(g.get("game_datetime", ""))[:10]
 
-        weather = None
-        if not skip_live:
-            try:
-                weather = fetch_forecast(g.get("venue_name", ""), game_date or "")
-            except Exception:  # noqa: BLE001
-                weather = None
+        weather = weather_by_gid.get(str(g.get("game_id", "")))
 
         plate, bases = _umpire_profile(g, home_retro, away_retro)
 
+        def _team_token(name: str) -> str:
+            low = name.strip().lower()
+            parts = low.split()
+            if len(parts) >= 2 and parts[-1] == "sox":
+                return " ".join(parts[-2:])
+            return parts[-1] if parts else low
+
+        away_tok = _team_token(away_full)
+        home_tok = _team_token(home_full)
         espn = None
         for eo in espn_odds:
-            # parity: away_full.split()[-1].lower() in eo["away_team"].lower() or home side…
-            eo_away = str(eo.get("away_team", ""))
-            eo_home = str(eo.get("home_team", ""))
-            if (
-                away_full.split()[-1].lower() in eo_away.lower()
-                or home_full.split()[-1].lower() in eo_home.lower()
-            ):
+            eo_away = str(eo.get("away_team", "")).lower()
+            eo_home = str(eo.get("home_team", "")).lower()
+            if away_tok in eo_away and home_tok in eo_home:
                 espn = {
                     "provider": str(eo.get("provider", "")),
                     "ml_away": str(eo.get("ml_away", "")),
                     "ml_home": str(eo.get("ml_home", "")),
                     "spread_home": str(eo.get("spread_home", "")),
                     "spread_away": str(eo.get("spread_away", "")),
+                    "spread": _nan(eo.get("spread")),
                     "details": str(eo.get("details", "")),
                     "over_under": str(eo.get("over_under", "")),
                     "over_odds": str(eo.get("over_odds", "")),
@@ -377,8 +471,84 @@ def export_today(skip_live: bool) -> None:
                 }
                 break
 
+        gid_str = str(g.get("game_id", ""))
+        pred_raw = model_preds.get(gid_str)
+        predictions_obj = None
+        if pred_raw:
+            from scipy.stats import skellam
+
+            from src.models.features import calculate_edge
+            from src.models.run_distribution_model import over_prob_at_line
+
+            mu_h = pred_raw["mu_home"]
+            mu_a = pred_raw["mu_away"]
+            h_win = pred_raw["home_win_prob"]
+            a_win = 1.0 - h_win
+            home_fav = _is_home_favorite(espn, h_win)
+            if home_fav:
+                h_cov = pred_raw["home_cover_prob"]
+                a_cov = 1.0 - h_cov
+            else:
+                a_cov = float(skellam.cdf(-2, mu_h, mu_a))
+                h_cov = 1.0 - a_cov
+
+            posted_total = None
+            if espn and espn.get("over_under"):
+                try:
+                    val = float(espn["over_under"])
+                    if val == val:  # finite
+                        posted_total = val
+                except (TypeError, ValueError):
+                    posted_total = None
+
+            over_p = (
+                over_prob_at_line(mu_h, mu_a, posted_total)
+                if posted_total is not None
+                else pred_raw["exp_over_prob"]
+            )
+            under_p = 1.0 - over_p
+
+            ml_h_odds = _parse_american_odds(espn.get("ml_home")) if espn else None
+            ml_a_odds = _parse_american_odds(espn.get("ml_away")) if espn else None
+            rl_h_odds = _parse_american_odds(espn.get("spread_home")) if espn else None
+            rl_a_odds = _parse_american_odds(espn.get("spread_away")) if espn else None
+            ov_odds = _parse_american_odds(espn.get("over_odds")) if espn else None
+            un_odds = _parse_american_odds(espn.get("under_odds")) if espn else None
+
+            predictions_obj = {
+                "mu_home": round(mu_h, 2),
+                "mu_away": round(mu_a, 2),
+                "expected_total": round(pred_raw["expected_total"], 2),
+                "home_win_prob": round(h_win, 4),
+                "away_win_prob": round(a_win, 4),
+                "home_cover_prob": round(h_cov, 4),
+                "away_cover_prob": round(a_cov, 4),
+                "home_favorite": home_fav,
+                "posted_total": posted_total,
+                "over_prob": round(over_p, 4),
+                "under_prob": round(under_p, 4),
+                "ml_edge_home": round(calculate_edge(h_win, ml_h_odds), 4)
+                if ml_h_odds is not None
+                else None,
+                "ml_edge_away": round(calculate_edge(a_win, ml_a_odds), 4)
+                if ml_a_odds is not None
+                else None,
+                "rl_edge_home": round(calculate_edge(h_cov, rl_h_odds), 4)
+                if rl_h_odds is not None
+                else None,
+                "rl_edge_away": round(calculate_edge(a_cov, rl_a_odds), 4)
+                if rl_a_odds is not None
+                else None,
+                "over_edge": round(calculate_edge(over_p, ov_odds), 4)
+                if ov_odds is not None
+                else None,
+                "under_edge": round(calculate_edge(under_p, un_odds), 4)
+                if un_odds is not None
+                else None,
+            }
+
         rec = {
-            "game_id": str(g.get("game_id", "")),
+            "game_id": gid_str,
             "away_name": away_full,
             "home_name": home_full,
             "away_probable_pitcher": g.get("away_probable_pitcher") or "TBD",
@@ -390,6 +560,7 @@ def export_today(skip_live: bool) -> None:
             "series_description": g.get("series_description", ""),
             "away_score": _nan(g.get("away_score")),
             "home_score": _nan(g.get("home_score")),
+            "predictions": predictions_obj,
             "context": {
                 "park_factor": _nan(park_factors.get(home_retro)),
                 "ump_park_avg": _nan(ump_park_avg.get(home_retro)),

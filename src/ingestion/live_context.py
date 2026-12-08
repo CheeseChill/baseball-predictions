@@ -9,8 +9,10 @@ is called once per nightly export, so process-level caching is unnecessary.
 from __future__ import annotations
 
 import datetime
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
@@ -507,14 +509,30 @@ def fetch_pitcher_stats(pitcher_name: str) -> dict:
 
 def fetch_espn_odds() -> list[dict]:
     """Today's MLB odds from ESPN's public APIs (scoreboard → per-event odds, parallel)."""
-    today = datetime.date.today().strftime("%Y%m%d")
+
+    def _get_with_retry(
+        url: str, timeout: int = 10, retries: int = 3, backoff: float = 0.6
+    ) -> requests.Response:
+        last_exc: Exception | None = None
+        for attempt in range(retries):
+            try:
+                resp = requests.get(url, timeout=timeout)
+                if resp.status_code == 429:
+                    time.sleep(backoff * (attempt + 1) * 2)
+                    continue
+                resp.raise_for_status()
+                return resp
+            except Exception as exc:
+                last_exc = exc
+                time.sleep(backoff * (attempt + 1))
+        raise last_exc if last_exc else RuntimeError("fetch failed")
+
+    today = datetime.datetime.now(ZoneInfo("America/New_York")).strftime("%Y%m%d")
     try:
-        resp = requests.get(
+        resp = _get_with_retry(
             f"https://site.api.espn.com/apis/site/v2/sports/baseball/mlb/scoreboard"
             f"?dates={today}&limit=30",
-            timeout=10,
         )
-        resp.raise_for_status()
         events = resp.json().get("events", [])
     except Exception:
         return []
@@ -532,10 +550,9 @@ def fetch_espn_odds() -> list[dict]:
                 (c["team"]["displayName"] for c in comp["competitors"] if c["homeAway"] == "away"),
                 "",
             )
-            odds_resp = requests.get(
+            odds_resp = _get_with_retry(
                 f"https://sports.core.api.espn.com/v2/sports/baseball/leagues/mlb"
                 f"/events/{eid}/competitions/{cid}/odds",
-                timeout=10,
             )
             items = odds_resp.json().get("items", [])
             if not items:
@@ -553,6 +570,7 @@ def fetch_espn_odds() -> list[dict]:
                 "ml_away": away_odds.get("moneyLine"),
                 "spread_home": spread_h,
                 "spread_away": spread_a,
+                "spread": o.get("spread"),
                 "details": o.get("details", "—"),
                 "over_under": o.get("overUnder"),
                 "over_odds": o.get("overOdds", "—"),

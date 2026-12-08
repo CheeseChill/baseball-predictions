@@ -180,6 +180,63 @@ def _load_gameinfo_csv(
 
 
 # ---------------------------------------------------------------------------
+# Point-in-time helpers (avoid lookahead bias)
+# ---------------------------------------------------------------------------
+
+_FILL_THRESHOLD = 10
+
+
+def _expanding_prior_sums(
+    df: pd.DataFrame,
+    group_cols: list[str],
+    value_cols: list[str],
+    date_col: str = "date",
+    tiebreak_col: str = "gid",
+) -> pd.DataFrame:
+    """Point-in-time cumulative sums, excluding the current game."""
+    d = df.sort_values(group_cols + [date_col, tiebreak_col]).copy()
+    grp = d.groupby(group_cols, sort=False)
+    cum_inclusive = grp[value_cols].cumsum()
+    prior = cum_inclusive - d[value_cols]
+    prior.columns = [f"prior_{c}" for c in value_cols]
+    d = pd.concat([d, prior], axis=1)
+    d["games_played_prior"] = grp.cumcount()
+    keep = list(
+        dict.fromkeys(
+            ["gid"] + group_cols + [f"prior_{c}" for c in value_cols] + ["games_played_prior"]
+        )
+    )
+    return d[keep]
+
+
+def _fill_with_prior_season(
+    df: pd.DataFrame,
+    full_season_stats: pd.DataFrame,
+    team_col: str,
+    value_cols: list[str],
+    min_games: int = _FILL_THRESHOLD,
+    games_col: str = "games_played_prior",
+) -> pd.DataFrame:
+    """Early-season fallback: fill low-sample rows with the team's full PRIOR season rate."""
+    d = df.copy()
+    prev = full_season_stats.rename(columns={"team": team_col}).copy()
+    prev["season"] = prev["season"] + 1
+    prev = prev.rename(columns={c: f"{c}_prevseason" for c in value_cols})
+    d = d.merge(
+        prev[["season", team_col] + [f"{c}_prevseason" for c in value_cols]],
+        on=["season", team_col],
+        how="left",
+    )
+    low_sample = d[games_col] < min_games
+    for c in value_cols:
+        prev_col = f"{c}_prevseason"
+        use_prev = low_sample & d[prev_col].notna()
+        d.loc[use_prev, c] = d.loc[use_prev, prev_col]
+        d[c] = d[c].fillna(d[prev_col])
+    return d.drop(columns=[f"{c}_prevseason" for c in value_cols])
+
+
+# ---------------------------------------------------------------------------
 # 3.3 — Rest Days & Doubleheaders
 # ---------------------------------------------------------------------------
 
@@ -225,29 +282,52 @@ def rest_days_features(min_year: int, max_year: int) -> pd.DataFrame:
 
 
 def fielding_features(min_year: int, max_year: int) -> pd.DataFrame:
-    """Season-level fielding metrics per team.
+    """Point-in-time fielding metrics per team per game (no lookahead).
 
-    Returns: season, team, errors_per_g, dp_rate, def_efficiency
+    Returns: gid, team, errors_per_g, dp_rate, def_efficiency
     """
-    ts = _load_teamstats(min_year, max_year)
-    grp = (
-        ts.groupby(["season", "team_full"])
+    warmup = max(min_year - 1, 2015)
+    ts = (
+        _load_teamstats(warmup, max_year)
+        .drop(columns=["team"])
+        .rename(columns={"team_full": "team"})
+    )
+
+    prior = _expanding_prior_sums(
+        ts, group_cols=["season", "team"], value_cols=["d_e", "d_dp", "d_po", "d_a"]
+    )
+    g = prior["games_played_prior"].clip(lower=1)
+    prior["errors_per_g"] = (prior["prior_d_e"] / g).round(3)
+    prior["dp_rate"] = (prior["prior_d_dp"] / g).round(3)
+    chances = (prior["prior_d_po"] + prior["prior_d_a"] + prior["prior_d_e"]).clip(lower=1)
+    prior["def_efficiency"] = ((prior["prior_d_po"] + prior["prior_d_a"]) / chances).round(4)
+
+    full = (
+        ts.groupby(["season", "team"])
         .agg(
             games=("gid", "count"),
-            total_errors=("d_e", "sum"),
+            total_e=("d_e", "sum"),
             total_dp=("d_dp", "sum"),
             total_po=("d_po", "sum"),
             total_a=("d_a", "sum"),
         )
         .reset_index()
-        .rename(columns={"team_full": "team"})
     )
-    g = grp["games"].clip(lower=1)
-    grp["errors_per_g"] = (grp["total_errors"] / g).round(3)
-    grp["dp_rate"] = (grp["total_dp"] / g).round(3)
-    chances = (grp["total_po"] + grp["total_a"] + grp["total_errors"]).clip(lower=1)
-    grp["def_efficiency"] = ((grp["total_po"] + grp["total_a"]) / chances).round(4)
-    return grp[["season", "team", "errors_per_g", "dp_rate", "def_efficiency"]]
+    fg = full["games"].clip(lower=1)
+    full["errors_per_g"] = (full["total_e"] / fg).round(3)
+    full["dp_rate"] = (full["total_dp"] / fg).round(3)
+    fchances = (full["total_po"] + full["total_a"] + full["total_e"]).clip(lower=1)
+    full["def_efficiency"] = ((full["total_po"] + full["total_a"]) / fchances).round(4)
+    full_season_stats = full[["season", "team", "errors_per_g", "dp_rate", "def_efficiency"]]
+
+    out = prior[
+        ["gid", "season", "team", "errors_per_g", "dp_rate", "def_efficiency", "games_played_prior"]
+    ]
+    out = _fill_with_prior_season(
+        out, full_season_stats, "team", ["errors_per_g", "dp_rate", "def_efficiency"]
+    )
+    out = out[out["season"] >= min_year]
+    return out[["gid", "team", "errors_per_g", "dp_rate", "def_efficiency"]].reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------
@@ -256,26 +336,42 @@ def fielding_features(min_year: int, max_year: int) -> pd.DataFrame:
 
 
 def kb_rate_features(min_year: int, max_year: int) -> pd.DataFrame:
-    """Season K%, BB%, K/BB ratio for each team's batting lineup.
+    """Point-in-time season-to-date K%, BB%, K/BB ratio (no lookahead).
 
-    Returns: season, team, K_rate, BB_rate, K_BB_ratio
+    Returns: gid, team, K_rate, BB_rate, K_BB_ratio
     """
-    ts = _load_teamstats(min_year, max_year)
-    grp = (
-        ts.groupby(["season", "team_full"])
-        .agg(
-            total_pa=("b_pa", "sum"),
-            total_k=("b_k", "sum"),
-            total_bb=("b_w", "sum"),
-        )
-        .reset_index()
+    warmup = max(min_year - 1, 2015)
+    ts = (
+        _load_teamstats(warmup, max_year)
+        .drop(columns=["team"])
         .rename(columns={"team_full": "team"})
     )
-    pa = grp["total_pa"].clip(lower=1)
-    grp["K_rate"] = (grp["total_k"] / pa).round(4)
-    grp["BB_rate"] = (grp["total_bb"] / pa).round(4)
-    grp["K_BB_ratio"] = (grp["total_k"] / grp["total_bb"].clip(lower=1)).round(3)
-    return grp[["season", "team", "K_rate", "BB_rate", "K_BB_ratio"]]
+
+    prior = _expanding_prior_sums(
+        ts, group_cols=["season", "team"], value_cols=["b_pa", "b_k", "b_w"]
+    )
+    pa = prior["prior_b_pa"].clip(lower=1)
+    prior["K_rate"] = (prior["prior_b_k"] / pa).round(4)
+    prior["BB_rate"] = (prior["prior_b_w"] / pa).round(4)
+    prior["K_BB_ratio"] = (prior["prior_b_k"] / prior["prior_b_w"].clip(lower=1)).round(3)
+
+    full = (
+        ts.groupby(["season", "team"])
+        .agg(total_pa=("b_pa", "sum"), total_k=("b_k", "sum"), total_bb=("b_w", "sum"))
+        .reset_index()
+    )
+    fpa = full["total_pa"].clip(lower=1)
+    full["K_rate"] = (full["total_k"] / fpa).round(4)
+    full["BB_rate"] = (full["total_bb"] / fpa).round(4)
+    full["K_BB_ratio"] = (full["total_k"] / full["total_bb"].clip(lower=1)).round(3)
+    full_season_stats = full[["season", "team", "K_rate", "BB_rate", "K_BB_ratio"]]
+
+    out = prior[["gid", "season", "team", "K_rate", "BB_rate", "K_BB_ratio", "games_played_prior"]]
+    out = _fill_with_prior_season(
+        out, full_season_stats, "team", ["K_rate", "BB_rate", "K_BB_ratio"]
+    )
+    out = out[out["season"] >= min_year]
+    return out[["gid", "team", "K_rate", "BB_rate", "K_BB_ratio"]].reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------
@@ -284,22 +380,33 @@ def kb_rate_features(min_year: int, max_year: int) -> pd.DataFrame:
 
 
 def lob_features(min_year: int, max_year: int) -> pd.DataFrame:
-    """Season LOB per game (reads teamstats CSV which has lob column).
+    """Point-in-time season-to-date LOB per game (no lookahead).
 
-    Returns: season, team, lob_per_g
+    Returns: gid, team, lob_per_g
     """
-    ts = _load_teamstats_csv(min_year, max_year)
-    grp = (
-        ts.groupby(["season", "team_full"])
-        .agg(
-            games=("gid", "count"),
-            total_lob=("lob", "sum"),
-        )
-        .reset_index()
+    warmup = max(min_year - 1, 2015)
+    ts = (
+        _load_teamstats_csv(warmup, max_year)
+        .drop(columns=["team"])
         .rename(columns={"team_full": "team"})
     )
-    grp["lob_per_g"] = (grp["total_lob"] / grp["games"].clip(lower=1)).round(2)
-    return grp[["season", "team", "lob_per_g"]]
+
+    prior = _expanding_prior_sums(ts, group_cols=["season", "team"], value_cols=["lob"])
+    g = prior["games_played_prior"].clip(lower=1)
+    prior["lob_per_g"] = (prior["prior_lob"] / g).round(2)
+
+    full = (
+        ts.groupby(["season", "team"])
+        .agg(games=("gid", "count"), total_lob=("lob", "sum"))
+        .reset_index()
+    )
+    full["lob_per_g"] = (full["total_lob"] / full["games"].clip(lower=1)).round(2)
+    full_season_stats = full[["season", "team", "lob_per_g"]]
+
+    out = prior[["gid", "season", "team", "lob_per_g", "games_played_prior"]]
+    out = _fill_with_prior_season(out, full_season_stats, "team", ["lob_per_g"])
+    out = out[out["season"] >= min_year]
+    return out[["gid", "team", "lob_per_g"]].reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------
@@ -558,25 +665,37 @@ def pythagorean_diff_features(min_year: int, max_year: int) -> pd.DataFrame:
 
 
 def baserunning_features(min_year: int, max_year: int) -> pd.DataFrame:
-    """Stolen base success rate and per-game rate.
+    """Point-in-time stolen-base success rate and per-game rate (no lookahead).
 
-    Returns: season, team, sb_success_rate, sb_rate
+    Returns: gid, team, sb_success_rate, sb_rate
     """
-    ts = _load_teamstats(min_year, max_year)
-    grp = (
-        ts.groupby(["season", "team_full"])
-        .agg(
-            games=("gid", "count"),
-            total_sb=("b_sb", "sum"),
-            total_cs=("b_cs", "sum"),
-        )
-        .reset_index()
+    warmup = max(min_year - 1, 2015)
+    ts = (
+        _load_teamstats(warmup, max_year)
+        .drop(columns=["team"])
         .rename(columns={"team_full": "team"})
     )
-    attempts = (grp["total_sb"] + grp["total_cs"]).clip(lower=1)
-    grp["sb_success_rate"] = (grp["total_sb"] / attempts).round(3)
-    grp["sb_rate"] = (grp["total_sb"] / grp["games"].clip(lower=1)).round(3)
-    return grp[["season", "team", "sb_success_rate", "sb_rate"]]
+
+    prior = _expanding_prior_sums(ts, group_cols=["season", "team"], value_cols=["b_sb", "b_cs"])
+    g = prior["games_played_prior"].clip(lower=1)
+    attempts = (prior["prior_b_sb"] + prior["prior_b_cs"]).clip(lower=1)
+    prior["sb_success_rate"] = (prior["prior_b_sb"] / attempts).round(3)
+    prior["sb_rate"] = (prior["prior_b_sb"] / g).round(3)
+
+    full = (
+        ts.groupby(["season", "team"])
+        .agg(games=("gid", "count"), total_sb=("b_sb", "sum"), total_cs=("b_cs", "sum"))
+        .reset_index()
+    )
+    fattempts = (full["total_sb"] + full["total_cs"]).clip(lower=1)
+    full["sb_success_rate"] = (full["total_sb"] / fattempts).round(3)
+    full["sb_rate"] = (full["total_sb"] / full["games"].clip(lower=1)).round(3)
+    full_season_stats = full[["season", "team", "sb_success_rate", "sb_rate"]]
+
+    out = prior[["gid", "season", "team", "sb_success_rate", "sb_rate", "games_played_prior"]]
+    out = _fill_with_prior_season(out, full_season_stats, "team", ["sb_success_rate", "sb_rate"])
+    out = out[out["season"] >= min_year]
+    return out[["gid", "team", "sb_success_rate", "sb_rate"]].reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------
@@ -703,35 +822,61 @@ def sp_vs_opp_features(min_year: int, max_year: int) -> pd.DataFrame:
 
 
 def daynight_split_features(min_year: int, max_year: int) -> pd.DataFrame:
-    """Season W% split by day vs. night games.
+    """Point-in-time W% split by day vs. night games (no lookahead).
 
-    Returns: season, team, day_WPct, night_WPct
+    Returns: gid, team, day_WPct, night_WPct
     """
-    gi = _load_gameinfo_csv(min_year, max_year)
+    warmup = max(min_year - 1, 2015)
+    gi = _load_gameinfo_csv(warmup, max_year)
     gi["dn"] = gi["daynight"].fillna("n").str.lower().str.strip()
 
     records = []
     for team_col in ("visteam", "hometeam"):
-        tmp = gi[["season", team_col, "dn", "wteam"]].rename(columns={team_col: "team"}).copy()
+        tmp = (
+            gi[["gid", "date", "season", team_col, "dn", "wteam"]]
+            .rename(columns={team_col: "team"})
+            .copy()
+        )
         tmp["won"] = (tmp["wteam"] == tmp["team"]).astype(int)
-        records.append(tmp[["season", "team", "dn", "won"]])
+        records.append(tmp[["gid", "date", "season", "team", "dn", "won"]])
 
-    df = pd.concat(records, ignore_index=True)
-    grp = (
-        df.groupby(["season", "team", "dn"])
-        .agg(games=("won", "count"), wins=("won", "sum"))
+    long = pd.concat(records, ignore_index=True)
+    long["team"] = long["team"].map(_code_to_name)
+    long["day_game"] = (long["dn"] == "day").astype(int)
+    long["day_win"] = long["won"] * long["day_game"]
+    long["night_game"] = (long["dn"] == "night").astype(int)
+    long["night_win"] = long["won"] * long["night_game"]
+
+    prior = _expanding_prior_sums(
+        long,
+        group_cols=["season", "team"],
+        value_cols=["day_game", "day_win", "night_game", "night_win"],
+    )
+    dg = prior["prior_day_game"].where(prior["prior_day_game"] > 0)
+    ng = prior["prior_night_game"].where(prior["prior_night_game"] > 0)
+    prior["day_WPct"] = (prior["prior_day_win"] / dg).round(3)
+    prior["night_WPct"] = (prior["prior_night_win"] / ng).round(3)
+
+    full = (
+        long.groupby(["season", "team"])
+        .agg(
+            total_day_g=("day_game", "sum"),
+            total_day_w=("day_win", "sum"),
+            total_night_g=("night_game", "sum"),
+            total_night_w=("night_win", "sum"),
+        )
         .reset_index()
     )
-    grp["WPct"] = (grp["wins"] / grp["games"].clip(lower=1)).round(3)
-    # Map Retrosheet codes to full names to match gameinfo/features.py convention
-    grp["team"] = grp["team"].map(_code_to_name)
+    fdg = full["total_day_g"].where(full["total_day_g"] > 0)
+    fng = full["total_night_g"].where(full["total_night_g"] > 0)
+    full["day_WPct"] = (full["total_day_w"] / fdg).round(3)
+    full["night_WPct"] = (full["total_night_w"] / fng).round(3)
+    full_season_stats = full[["season", "team", "day_WPct", "night_WPct"]]
 
-    # gameinfo.csv uses 'day' and 'night' (full words)
-    day_ = grp[grp["dn"] == "day"][["season", "team", "WPct"]].rename(columns={"WPct": "day_WPct"})
-    night_ = grp[grp["dn"] == "night"][["season", "team", "WPct"]].rename(
-        columns={"WPct": "night_WPct"}
-    )
-    return day_.merge(night_, on=["season", "team"], how="outer")
+    out = prior[["gid", "season", "team", "day_WPct", "night_WPct", "games_played_prior"]]
+    out = _fill_with_prior_season(out, full_season_stats, "team", ["day_WPct", "night_WPct"])
+    out = out[out["season"] >= min_year]
+    return out[["gid", "team", "day_WPct", "night_WPct"]].reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------
@@ -765,6 +910,8 @@ def platoon_features(min_year: int, max_year: int) -> pd.DataFrame:
         )
         .reset_index()
     )
+    # Lookahead fix: use PRIOR season's completed roster mix.
+    bat_grp["season"] = bat_grp["season"] + 1
 
     # Starting pitcher throw arm per game
     p = pd.read_parquet(_RETRO / "pitching.parquet")
@@ -876,15 +1023,10 @@ def _load_savant_pitcher_csv(min_year: int, max_year: int) -> pd.DataFrame:
 def _build_savant_batter_team_agg(min_year: int, max_year: int) -> pd.DataFrame:
     """Aggregate Savant batter stats to (season, team) via Chadwick cross-reference.
 
-    Uses retrosheet batting rows (which have the Retrosheet player ID and team) to
-    anchor which players belong to each team, then joins the Savant player_id through
-    the Chadwick Bureau registry.
-
-    Returns DataFrame with columns:
-        season, team, team_barrel_pct, team_exit_velo, team_sprint_speed,
-        team_oaa, team_xwoba, team_xwoba_diff
+    Lookahead fix: uses the PRIOR season's completed Savant stats (season + 1).
     """
-    sv = _load_savant_batter_csv(min_year, max_year)
+    warmup = max(min_year - 1, 2015)
+    sv = _load_savant_batter_csv(warmup, max_year)
     if sv.empty:
         return pd.DataFrame()
 
@@ -907,7 +1049,7 @@ def _build_savant_batter_team_agg(min_year: int, max_year: int) -> pd.DataFrame:
     )
     bat = bat[["id", "team", "date"]].copy()
     bat["season"] = pd.to_numeric(bat["date"].astype(str).str[:4], errors="coerce")
-    bat = bat[(bat["season"] >= min_year) & (bat["season"] <= max_year)]
+    bat = bat[(bat["season"] >= warmup) & (bat["season"] <= max_year)]
     bat = bat[["id", "team", "season"]].drop_duplicates()
 
     # Chadwick: retro_id → mlbam player_id
@@ -955,17 +1097,18 @@ def _build_savant_batter_team_agg(min_year: int, max_year: int) -> pd.DataFrame:
     agg = merged.groupby(["season", "team"]).agg(**agg_dict).reset_index()
     team_map = {k: _code_to_name(k) for k in agg["team"].unique()}
     agg["team"] = agg["team"].map(team_map).fillna(agg["team"])
+    agg["season"] = agg["season"] + 1
+    agg = agg[agg["season"] >= min_year]
     return agg.round(3)
 
 
 def _build_savant_sp_agg(min_year: int, max_year: int) -> pd.DataFrame:
     """Aggregate Savant pitcher stats to (season, id_retro) via Chadwick join.
 
-    Returns DataFrame with columns:
-        season, id (retrosheet pitcher ID), sp_xwoba, sp_wobadiff,
-        sp_barrel_allowed, sp_whiff_pct, sp_edge_pct
+    Lookahead fix: uses the PRIOR season's completed Savant stats (season + 1).
     """
-    sp = _load_savant_pitcher_csv(min_year, max_year)
+    warmup = max(min_year - 1, 2015)
+    sp = _load_savant_pitcher_csv(warmup, max_year)
     if sp.empty:
         return pd.DataFrame()
 
@@ -1007,6 +1150,8 @@ def _build_savant_sp_agg(min_year: int, max_year: int) -> pd.DataFrame:
             "edge_percent": "sp_edge_pct",
         }
     )
+    sp["season"] = sp["season"] + 1
+    sp = sp[sp["season"] >= min_year]
     keep = ["id", "season"] + [
         c
         for c in ["sp_xwoba", "sp_wobadiff", "sp_barrel_allowed", "sp_whiff_pct", "sp_edge_pct"]
@@ -1023,15 +1168,10 @@ def _build_savant_sp_agg(min_year: int, max_year: int) -> pd.DataFrame:
 def team_consistency(min_year: int, max_year: int) -> pd.DataFrame:
     """Proportion of games where each team scores above / allows below median.
 
-    ``con_r``  = fraction of games where team scored > season median scored
-    ``con_ra`` = fraction of games where team allowed < season median allowed
-
-    High con_r + high con_ra → reliable scoring environment (better for unders).
-    Low con_r → boom-or-bust offense (wider run distribution).
-
-    Returns: season, team, con_r, con_ra
+    Lookahead fix: uses the PRIOR season's completed numbers (season + 1).
     """
-    gi = _load_gameinfo_csv(min_year, max_year)
+    warmup = max(min_year - 1, 2015)
+    gi = _load_gameinfo_csv(warmup, max_year)
     gi["vruns"] = pd.to_numeric(gi["vruns"], errors="coerce")
     gi["hruns"] = pd.to_numeric(gi["hruns"], errors="coerce")
     gi = gi.dropna(subset=["vruns", "hruns"])
@@ -1064,7 +1204,11 @@ def team_consistency(min_year: int, max_year: int) -> pd.DataFrame:
         )
         .reset_index()
     )
+    # Lookahead fix: use PRIOR season's completed roster mix.
+    bat_grp["season"] = bat_grp["season"] + 1
     agg["team"] = agg["team"].map(_code_to_name).fillna(agg["team"])
+    agg["season"] = agg["season"] + 1
+    agg = agg[agg["season"] >= min_year]
     return agg[["season", "team", "con_r", "con_ra"]].round(3)
 
 
@@ -1088,9 +1232,10 @@ def woba_team_features(min_year: int, max_year: int) -> pd.DataFrame:
     except Exception:
         return pd.DataFrame()
 
+    warmup = max(min_year - 1, 2015)
     bat = pd.read_parquet(_RETRO / "batting.parquet")
     bat["season"] = pd.to_numeric(bat["date"].astype(str).str[:4], errors="coerce")
-    bat = bat[(bat["season"] >= min_year) & (bat["season"] <= max_year)].copy()
+    bat = bat[(bat["season"] >= warmup) & (bat["season"] <= max_year)].copy()
 
     for col in ("b_ab", "b_h", "b_d", "b_t", "b_hr", "b_sf", "b_hbp", "b_w", "b_k"):
         bat[col] = pd.to_numeric(bat[col], errors="coerce").fillna(0)
@@ -1141,6 +1286,8 @@ def woba_team_features(min_year: int, max_year: int) -> pd.DataFrame:
 
     out = pd.concat(results, ignore_index=True)
     out["team"] = out["team"].map(_code_to_name).fillna(out["team"])
+    out["season"] = out["season"] + 1
+    out = out[out["season"] >= min_year]
     return out[["season", "team", "team_wOBA"]].round(4)
 
 
@@ -1164,17 +1311,18 @@ def fip_sp_features(min_year: int, max_year: int) -> pd.DataFrame:
     except Exception:
         return pd.DataFrame()
 
-    p = pd.read_parquet(_RETRO / "pitching.parquet")
-    p["season"] = pd.to_numeric(p["date"].astype(str).str[:4], errors="coerce")
-    p = p[(p["season"] >= min_year) & (p["season"] <= max_year) & (p["p_gs"] == 1.0)].copy()
+    warmup = max(min_year - 1, 2015)
+    p_all = pd.read_parquet(_RETRO / "pitching.parquet")
+    p_all["season"] = pd.to_numeric(p_all["date"].astype(str).str[:4], errors="coerce")
+    p_all = p_all[(p_all["season"] >= warmup) & (p_all["season"] <= max_year) & (p_all["p_gs"] == 1.0)].copy()
     for col in ("p_ipouts", "p_hr", "p_w", "p_iw", "p_k", "p_hbp"):
-        p[col] = pd.to_numeric(p[col], errors="coerce").fillna(0)
-    p["ip"] = p["p_ipouts"] / 3
-    p["uBB"] = (p["p_w"] - p["p_iw"]).clip(lower=0)
+        p_all[col] = pd.to_numeric(p_all[col], errors="coerce").fillna(0)
+    p_all["ip"] = p_all["p_ipouts"] / 3
+    p_all["uBB"] = (p_all["p_w"] - p_all["p_iw"]).clip(lower=0)
 
     # Season aggregates per pitcher
     sp_agg = (
-        p.groupby(["season", "id"])
+        p_all.groupby(["season", "id"])
         .agg(
             total_ip=("ip", "sum"),
             total_hr=("p_hr", "sum"),
@@ -1211,8 +1359,10 @@ def fip_sp_features(min_year: int, max_year: int) -> pd.DataFrame:
         results.append(season_df)
 
     sp_agg = pd.concat(results, ignore_index=True)
+    sp_agg["season"] = sp_agg["season"] + 1
+    p = p_all[p_all["season"] >= min_year].copy()
 
-    # Merge back to game-starter rows
+    # Merge back to game-starter rows using prior-season FIP
     p = p.merge(sp_agg[["season", "id", "sp_FIP"]], on=["season", "id"], how="left")
 
     home = (
