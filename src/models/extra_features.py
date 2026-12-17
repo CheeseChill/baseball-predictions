@@ -1205,7 +1205,6 @@ def team_consistency(min_year: int, max_year: int) -> pd.DataFrame:
         .reset_index()
     )
     # Lookahead fix: use PRIOR season's completed roster mix.
-    bat_grp["season"] = bat_grp["season"] + 1
     agg["team"] = agg["team"].map(_code_to_name).fillna(agg["team"])
     agg["season"] = agg["season"] + 1
     agg = agg[agg["season"] >= min_year]
