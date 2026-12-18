@@ -22,6 +22,7 @@ bảo tính nhất quán — điều đó đã có sẵn).
 
 Target thô: hruns, vruns (số run thực tế mỗi đội — không phải nhị phân).
 """
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -53,22 +54,28 @@ RUN_DIST_FEATURES: list[str] = [c for c in TOTALS_FEATURES if c != "exp_total"]
 # Training
 # ---------------------------------------------------------------------------
 
+
 def _make_regressor() -> Pipeline:
-    return Pipeline([
-        ("scaler", StandardScaler()),
-        ("xgb", XGBRegressor(
-            objective="count:poisson",
-            n_estimators=300,
-            max_depth=4,
-            learning_rate=0.05,
-            subsample=0.8,
-            colsample_bytree=0.8,
-            min_child_weight=10,
-            reg_alpha=0.1,
-            reg_lambda=1.0,
-            random_state=42,
-        )),
-    ])
+    return Pipeline(
+        [
+            ("scaler", StandardScaler()),
+            (
+                "xgb",
+                XGBRegressor(
+                    objective="count:poisson",
+                    n_estimators=300,
+                    max_depth=4,
+                    learning_rate=0.05,
+                    subsample=0.8,
+                    colsample_bytree=0.8,
+                    min_child_weight=10,
+                    reg_alpha=0.1,
+                    reg_lambda=1.0,
+                    random_state=42,
+                ),
+            ),
+        ]
+    )
 
 
 def train_run_distribution_model(
@@ -113,17 +120,30 @@ def train_run_distribution_model(
     }
 
     # --- Suy ra cả 3 market từ (mu_home, mu_away) ---------------------------
-    p_home_win   = 1 - skellam.cdf(0, mu_home, mu_away)
+    p_home_win = 1 - skellam.cdf(0, mu_home, mu_away)
     p_home_cover = 1 - skellam.cdf(1, mu_home, mu_away)  # diff >= 2
 
     exp_total_test = df["exp_total"].values[split_idx:]
     mu_total = mu_home + mu_away
     p_over = poisson.sf(np.floor(exp_total_test), mu_total)
 
-    test_df = df.iloc[split_idx:][
-        ["date", "hometeam", "visteam", "hruns", "vruns", "exp_total",
-         "home_win", "home_cover", "went_over"]
-    ].copy().reset_index(drop=True)
+    test_df = (
+        df.iloc[split_idx:][
+            [
+                "date",
+                "hometeam",
+                "visteam",
+                "hruns",
+                "vruns",
+                "exp_total",
+                "home_win",
+                "home_cover",
+                "went_over",
+            ]
+        ]
+        .copy()
+        .reset_index(drop=True)
+    )
     test_df["mu_home"] = mu_home
     test_df["mu_away"] = mu_away
     test_df["pred_home_win_prob"] = p_home_win
@@ -131,14 +151,16 @@ def train_run_distribution_model(
     test_df["pred_over_prob"] = p_over
 
     # --- Kiểm chứng tính nhất quán (phải luôn = 0 theo cấu trúc toán học) --
-    consistency_violations = int((test_df["pred_home_cover_prob"] > test_df["pred_home_win_prob"] + 1e-9).sum())
+    consistency_violations = int(
+        (test_df["pred_home_cover_prob"] > test_df["pred_home_win_prob"] + 1e-9).sum()
+    )
 
     def _clf_metrics(y_true, y_prob, label):
         y_prob = np.clip(y_prob, 1e-6, 1 - 1e-6)
         return {
             f"brier_score_{label}": float(brier_score_loss(y_true, y_prob)),
-            f"log_loss_{label}":    float(log_loss(y_true, y_prob)),
-            f"roc_auc_{label}":     float(roc_auc_score(y_true, y_prob)),
+            f"log_loss_{label}": float(log_loss(y_true, y_prob)),
+            f"roc_auc_{label}": float(roc_auc_score(y_true, y_prob)),
         }
 
     metrics = {**reg_metrics, "consistency_violations": consistency_violations}
@@ -146,14 +168,26 @@ def train_run_distribution_model(
     metrics.update(_clf_metrics(test_df["home_cover"], p_home_cover, "spread"))
     metrics.update(_clf_metrics(test_df["went_over"], p_over, "totals"))
 
-    importances_home = pd.DataFrame({
-        "feature": feature_cols,
-        "importance": model_home.named_steps["xgb"].feature_importances_,
-    }).sort_values("importance", ascending=False).reset_index(drop=True)
-    importances_away = pd.DataFrame({
-        "feature": feature_cols,
-        "importance": model_away.named_steps["xgb"].feature_importances_,
-    }).sort_values("importance", ascending=False).reset_index(drop=True)
+    importances_home = (
+        pd.DataFrame(
+            {
+                "feature": feature_cols,
+                "importance": model_home.named_steps["xgb"].feature_importances_,
+            }
+        )
+        .sort_values("importance", ascending=False)
+        .reset_index(drop=True)
+    )
+    importances_away = (
+        pd.DataFrame(
+            {
+                "feature": feature_cols,
+                "importance": model_away.named_steps["xgb"].feature_importances_,
+            }
+        )
+        .sort_values("importance", ascending=False)
+        .reset_index(drop=True)
+    )
 
     model_io.save_regressor_pipeline(model_home, HOME_MODEL_PATH, feature_cols=feature_cols)
     model_io.save_regressor_pipeline(model_away, AWAY_MODEL_PATH, feature_cols=feature_cols)
@@ -174,6 +208,7 @@ def train_run_distribution_model(
 # ---------------------------------------------------------------------------
 # Inference
 # ---------------------------------------------------------------------------
+
 
 def over_prob_at_line(mu_home, mu_away, line: float):
     """Tính lại P(over) tại một mốc tổng điểm bất kỳ, từ (mu_home, mu_away)
@@ -281,10 +316,7 @@ def predict_game(
         if odds_col is None or odds_col not in game_features.columns:
             return None
         odds = game_features[odds_col].values
-        return [
-            calculate_edge(float(p), o) if pd.notna(o) else np.nan
-            for p, o in zip(prob, odds)
-        ]
+        return [calculate_edge(float(p), o) if pd.notna(o) else np.nan for p, o in zip(prob, odds)]
 
     if home_ml_col or away_ml_col:
         e_home = _edge(p_home_win, home_ml_col)

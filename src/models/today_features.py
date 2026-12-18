@@ -46,6 +46,7 @@ Nothing here is invented data — every fallback mirrors an existing fallback
 already present in features.build_model_features(), just applied one game
 earlier (before a gid exists) instead of after.
 """
+
 from __future__ import annotations
 
 import shutil
@@ -59,17 +60,16 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import src.models.extra_features as ef  # noqa: E402
 from retrosheet import (  # noqa: E402
     RAW_DIR,
     TEAM_NAMES,
     _read_with_supplement,
-    load_gameinfo,
     load_pitching,
     season_standings,
     season_team_batting,
     season_team_pitching,
 )
-import src.models.extra_features as ef  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Team-name mapping: MLB Stats API full name -> Retrosheet 3-letter code.
@@ -82,21 +82,36 @@ import src.models.extra_features as ef  # noqa: E402
 # the short name through TEAM_NAMES rather than hardcoding it here.
 # ---------------------------------------------------------------------------
 MLB_FULLNAME_TO_CODE: dict[str, str] = {
-    "Arizona Diamondbacks": "ARI", "Atlanta Braves": "ATL",
-    "Athletics": "ATH", "Oakland Athletics": "ATH",
-    "Baltimore Orioles": "BAL", "Boston Red Sox": "BOS",
-    "Chicago Cubs": "CHN", "Chicago White Sox": "CHA",
-    "Cincinnati Reds": "CIN", "Cleveland Guardians": "CLE",
-    "Colorado Rockies": "COL", "Detroit Tigers": "DET",
-    "Houston Astros": "HOU", "Kansas City Royals": "KCA",
-    "Los Angeles Angels": "ANA", "Los Angeles Dodgers": "LAN",
-    "Miami Marlins": "MIA", "Milwaukee Brewers": "MIL",
-    "Minnesota Twins": "MIN", "New York Mets": "NYN",
-    "New York Yankees": "NYA", "Philadelphia Phillies": "PHI",
-    "Pittsburgh Pirates": "PIT", "San Diego Padres": "SDN",
-    "San Francisco Giants": "SFN", "Seattle Mariners": "SEA",
-    "St. Louis Cardinals": "SLN", "Tampa Bay Rays": "TBA",
-    "Texas Rangers": "TEX", "Toronto Blue Jays": "TOR",
+    "Arizona Diamondbacks": "ARI",
+    "Atlanta Braves": "ATL",
+    "Athletics": "ATH",
+    "Oakland Athletics": "ATH",
+    "Baltimore Orioles": "BAL",
+    "Boston Red Sox": "BOS",
+    "Chicago Cubs": "CHN",
+    "Chicago White Sox": "CHA",
+    "Cincinnati Reds": "CIN",
+    "Cleveland Guardians": "CLE",
+    "Colorado Rockies": "COL",
+    "Detroit Tigers": "DET",
+    "Houston Astros": "HOU",
+    "Kansas City Royals": "KCA",
+    "Los Angeles Angels": "ANA",
+    "Los Angeles Dodgers": "LAN",
+    "Miami Marlins": "MIA",
+    "Milwaukee Brewers": "MIL",
+    "Minnesota Twins": "MIN",
+    "New York Mets": "NYN",
+    "New York Yankees": "NYA",
+    "Philadelphia Phillies": "PHI",
+    "Pittsburgh Pirates": "PIT",
+    "San Diego Padres": "SDN",
+    "San Francisco Giants": "SFN",
+    "Seattle Mariners": "SEA",
+    "St. Louis Cardinals": "SLN",
+    "Tampa Bay Rays": "TBA",
+    "Texas Rangers": "TEX",
+    "Toronto Blue Jays": "TOR",
     "Washington Nationals": "WAS",
 }
 
@@ -122,8 +137,11 @@ def team_short_name(mlb_full_name: str) -> str:
 # ---------------------------------------------------------------------------
 
 _MERGED_FILES = [
-    "gameinfo.parquet", "teamstats.parquet",
-    "pitching.parquet", "batting.parquet", "allplayers.parquet",
+    "gameinfo.parquet",
+    "teamstats.parquet",
+    "pitching.parquet",
+    "batting.parquet",
+    "allplayers.parquet",
 ]
 
 
@@ -172,6 +190,7 @@ def _merged_retro_dir():
 # build_model_features() needs, using current-season-aware data.
 # ---------------------------------------------------------------------------
 
+
 def build_today_team_table(cur_year: int) -> pd.DataFrame:
     """One row per team (for `cur_year`) with all season-level Team + Matchup
     columns build_model_features() computes, using merged (base+current) data.
@@ -186,9 +205,8 @@ def build_today_team_table(cur_year: int) -> pd.DataFrame:
         tpitch = season_team_pitching(cur_year, cur_year)[["season", "team", "ERA", "WHIP", "K9"]]
         tbat = season_team_batting(cur_year, cur_year)[["season", "team", "BA", "SLG"]]
 
-        team = (
-            stnd.merge(tpitch, on=["season", "team"], how="left")
-                .merge(tbat, on=["season", "team"], how="left")
+        team = stnd.merge(tpitch, on=["season", "team"], how="left").merge(
+            tbat, on=["season", "team"], how="left"
         )
 
         for label, fn, cols in [
@@ -199,10 +217,18 @@ def build_today_team_table(cur_year: int) -> pd.DataFrame:
             ("team_consistency", ef.team_consistency, ["con_r", "con_ra"]),
             ("daynight", ef.daynight_split_features, ["day_WPct", "night_WPct"]),
             ("woba", ef.woba_team_features, ["team_wOBA"]),
-            ("savant_team", ef.savant_team_features, [
-                "team_barrel_pct", "team_exit_velo", "team_sprint_speed",
-                "team_oaa", "team_xwoba", "team_xwoba_diff",
-            ]),
+            (
+                "savant_team",
+                ef.savant_team_features,
+                [
+                    "team_barrel_pct",
+                    "team_exit_velo",
+                    "team_sprint_speed",
+                    "team_oaa",
+                    "team_xwoba",
+                    "team_xwoba_diff",
+                ],
+            ),
         ]:
             try:
                 df = fn(cur_year, cur_year)
@@ -215,7 +241,12 @@ def build_today_team_table(cur_year: int) -> pd.DataFrame:
             # specific game. For "today" we want each team's most RECENT
             # snapshot (as of their last played game), so collapse to one
             # row per team before merging on (season, team) below.
-            if df is not None and not df.empty and "season" not in df.columns and "gid" in df.columns:
+            if (
+                df is not None
+                and not df.empty
+                and "season" not in df.columns
+                and "gid" in df.columns
+            ):
                 df = (
                     df.sort_values("gid")
                     .groupby("team", as_index=False)
@@ -230,8 +261,7 @@ def build_today_team_table(cur_year: int) -> pd.DataFrame:
             # range variation). Fall back to last season's per-team numbers
             # instead of feeding it a literal 0.
             is_degenerate = (
-                df is None or df.empty
-                or (keep_cols and (df[keep_cols].fillna(0) == 0).all().all())
+                df is None or df.empty or (keep_cols and (df[keep_cols].fillna(0) == 0).all().all())
             )
             if is_degenerate:
                 try:
@@ -242,16 +272,16 @@ def build_today_team_table(cur_year: int) -> pd.DataFrame:
                             # same point-in-time collapse as above: use each
                             # team's LAST game of the completed prior season
                             # as its "full season" snapshot.
-                            df = (
-                                df.sort_values("gid")
-                                .groupby("team", as_index=False)
-                                .tail(1)
-                            )
+                            df = df.sort_values("gid").groupby("team", as_index=False).tail(1)
                         df["season"] = cur_year  # relabel so it still merges onto this year's rows
-                        print(f"[today_features] NOTE: {label} has no {cur_year} data yet, "
-                              f"using {cur_year - 1} season stats instead.")
+                        print(
+                            f"[today_features] NOTE: {label} has no {cur_year} data yet, "
+                            f"using {cur_year - 1} season stats instead."
+                        )
                 except Exception as exc:  # noqa: BLE001
-                    print(f"[today_features] WARNING: {label} fallback to {cur_year - 1} failed: {exc}")
+                    print(
+                        f"[today_features] WARNING: {label} fallback to {cur_year - 1} failed: {exc}"
+                    )
                     continue
             if df is None or df.empty:
                 continue
@@ -265,7 +295,8 @@ def build_today_team_table(cur_year: int) -> pd.DataFrame:
             if not pyth.empty:
                 team = team.merge(
                     pyth.rename(columns={"pyth_diff": "pyth_diff"}),
-                    on=["season", "team"], how="left",
+                    on=["season", "team"],
+                    how="left",
                 )
         except Exception as exc:  # noqa: BLE001
             print(f"[today_features] WARNING: pythagorean_diff failed: {exc}")
@@ -280,15 +311,19 @@ def build_today_pct_left_bat(cur_year: int) -> pd.DataFrame:
         ap = pd.read_parquet(ef._RETRO / "allplayers.parquet")
     ap = ap[ap["season"] == cur_year].copy()
     ap["team_full"] = ap["team"].map(ef._code_to_name)
-    grp = ap.groupby(["season", "team_full"]).apply(
-        lambda d: pd.Series({"pct_left_bat": (d["bat"] == "L").mean()})
-    ).reset_index().rename(columns={"team_full": "team"})
+    grp = (
+        ap.groupby(["season", "team_full"])
+        .apply(lambda d: pd.Series({"pct_left_bat": (d["bat"] == "L").mean()}))
+        .reset_index()
+        .rename(columns={"team_full": "team"})
+    )
     return grp
 
 
 # ---------------------------------------------------------------------------
 # Bullpen fatigue (last 3 days before today) — no gid needed, just team+date.
 # ---------------------------------------------------------------------------
+
 
 def today_bullpen_fatigue(team_short: str, as_of_date: pd.Timestamp) -> tuple[float, float]:
     """(bullpen_ip_3d, pen_arms_3d) for `team_short` in the 3 days before
@@ -309,17 +344,26 @@ def today_bullpen_fatigue(team_short: str, as_of_date: pd.Timestamp) -> tuple[fl
 # Mirrors the wind-code / temp-bucket logic in extra_features.py exactly.
 # ---------------------------------------------------------------------------
 
-def today_weather_features(temp_f: float | None, wind_mph: float | None,
-                            wind_dir_deg: float | None, is_dome: bool,
-                            precip_prob_pct: float | None) -> dict:
+
+def today_weather_features(
+    temp_f: float | None,
+    wind_mph: float | None,
+    wind_dir_deg: float | None,
+    is_dome: bool,
+    precip_prob_pct: float | None,
+) -> dict:
     """Build wind_out/wind_in/dome_flag/temp_cold/temp_hot/overcast_flag
     from a live weather forecast (temp in F, wind in mph, wind direction in
     degrees, dome flag, precip probability)."""
     dome_flag = 1.0 if is_dome else 0.0
     if is_dome:
         return {
-            "wind_out": 0.0, "wind_in": 0.0, "dome_flag": 1.0,
-            "temp_cold": 0.0, "temp_hot": 0.0, "overcast_flag": 0.0,
+            "wind_out": 0.0,
+            "wind_in": 0.0,
+            "dome_flag": 1.0,
+            "temp_cold": 0.0,
+            "temp_hot": 0.0,
+            "overcast_flag": 0.0,
         }
     temp = temp_f if temp_f is not None else 70.0
     wind = wind_mph if wind_mph is not None else 0.0
@@ -334,8 +378,12 @@ def today_weather_features(temp_f: float | None, wind_mph: float | None,
     temp_hot = 1.0 if temp >= 85 else 0.0
     overcast_flag = 1.0 if (precip_prob_pct or 0) >= 50 else 0.0
     return {
-        "wind_out": wind_out, "wind_in": wind_in, "dome_flag": dome_flag,
-        "temp_cold": temp_cold, "temp_hot": temp_hot, "overcast_flag": overcast_flag,
+        "wind_out": wind_out,
+        "wind_in": wind_in,
+        "dome_flag": dome_flag,
+        "temp_cold": temp_cold,
+        "temp_hot": temp_hot,
+        "overcast_flag": overcast_flag,
     }
 
 
@@ -347,20 +395,35 @@ def today_weather_features(temp_f: float | None, wind_mph: float | None,
 # ---------------------------------------------------------------------------
 
 DEFAULT_CONTEXT = {
-    "ump_runs_avg": 8.5, "ump_above_avg_flag": 0.0,
-    "ump_home_games": 0, "ump_home_over_mean": 0.0, "ump_home_trend": 0.0,
-    "ump1b_runs_avg": 8.5, "ump2b_runs_avg": 8.5, "ump3b_runs_avg": 8.5,
-    "pf_basic_R": 100.0, "pf_basic_L": 100.0, "pf_hr_R": 100.0, "pf_hr_L": 100.0,
+    "ump_runs_avg": 8.5,
+    "ump_above_avg_flag": 0.0,
+    "ump_home_games": 0,
+    "ump_home_over_mean": 0.0,
+    "ump_home_trend": 0.0,
+    "ump1b_runs_avg": 8.5,
+    "ump2b_runs_avg": 8.5,
+    "ump3b_runs_avg": 8.5,
+    "pf_basic_R": 100.0,
+    "pf_basic_L": 100.0,
+    "pf_hr_R": 100.0,
+    "pf_hr_L": 100.0,
 }
 
 DEFAULT_SAVANT_TEAM = {
-    "team_barrel_pct": 8.0, "team_exit_velo": 88.5, "team_sprint_speed": 27.0,
-    "team_oaa": 0.0, "team_xwoba": 0.320, "team_xwoba_diff": 0.0,
+    "team_barrel_pct": 8.0,
+    "team_exit_velo": 88.5,
+    "team_sprint_speed": 27.0,
+    "team_oaa": 0.0,
+    "team_xwoba": 0.320,
+    "team_xwoba_diff": 0.0,
 }
 
 DEFAULT_SAVANT_SP = {
-    "sp_xwoba": 0.320, "sp_wobadiff": 0.0, "sp_barrel_allowed": 8.0,
-    "sp_whiff_pct": 24.0, "sp_edge_pct": 43.0,
+    "sp_xwoba": 0.320,
+    "sp_wobadiff": 0.0,
+    "sp_barrel_allowed": 8.0,
+    "sp_whiff_pct": 24.0,
+    "sp_edge_pct": 43.0,
 }
 
 
@@ -369,6 +432,7 @@ DEFAULT_SAVANT_SP = {
 # this sandbox — statsapi.mlb.com isn't reachable here — needs to be run
 # and verified on a machine with real network access).
 # ---------------------------------------------------------------------------
+
 
 def today_sp_stats(pitcher_name: str, team_era: float, team_whip: float, team_k9: float) -> dict:
     """Live ERA/WHIP/K9/throw-hand for today's probable starter, via
@@ -401,8 +465,10 @@ def today_sp_stats(pitcher_name: str, team_era: float, team_whip: float, team_k9
 # column, ready to hand to predict_moneyline()/predict_spread()/predict_totals().
 # ---------------------------------------------------------------------------
 
-def build_todays_features(schedule: pd.DataFrame, odds: pd.DataFrame,
-                           weather: pd.DataFrame) -> pd.DataFrame:
+
+def build_todays_features(
+    schedule: pd.DataFrame, odds: pd.DataFrame, weather: pd.DataFrame
+) -> pd.DataFrame:
     """Build a model-ready feature matrix for today's games.
 
     Args:
@@ -418,6 +484,7 @@ def build_todays_features(schedule: pd.DataFrame, odds: pd.DataFrame,
         hometeam/visteam/date identifiers and the odds columns models need.
     """
     import datetime as _dt
+
     from src.models.features import ALL_FEATURE_COLS
 
     if schedule.empty:
@@ -435,8 +502,11 @@ def build_todays_features(schedule: pd.DataFrame, odds: pd.DataFrame,
             feat = feat.rename(columns={"game_id_y": "game_id"})
 
     if not weather.empty:
-        weather_cols = [c for c in ["game_id", "temp_f", "wind_mph", "wind_dir_deg",
-                                     "precip_prob_pct", "is_dome"] if c in weather.columns]
+        weather_cols = [
+            c
+            for c in ["game_id", "temp_f", "wind_mph", "wind_dir_deg", "precip_prob_pct", "is_dome"]
+            if c in weather.columns
+        ]
         if "game_id" in weather_cols:
             feat = feat.merge(weather[weather_cols], on="game_id", how="left")
 
@@ -467,7 +537,9 @@ def build_todays_features(schedule: pd.DataFrame, odds: pd.DataFrame,
     feat["home_RD_G"] = feat["home_RD_per_G"]
     feat["away_RD_G"] = feat["away_RD_per_G"]
     feat["exp_total"] = feat["home_RS_G"] + feat["away_RS_G"]
-    feat["matchup_k_delta"] = (feat["home_K_rate"].fillna(0) - feat["away_K_rate"].fillna(0)).round(4)
+    feat["matchup_k_delta"] = (feat["home_K_rate"].fillna(0) - feat["away_K_rate"].fillna(0)).round(
+        4
+    )
 
     # Savant team quality: NaN when the raw Savant CSVs aren't available
     # locally (gitignored, populated by the daily ingestion run) — same
@@ -483,20 +555,37 @@ def build_todays_features(schedule: pd.DataFrame, odds: pd.DataFrame,
     # ---- SP group (live, per game) ------------------------------------------
     sp_rows = []
     for _, g in feat.iterrows():
-        home_sp = today_sp_stats(g.get("home_probable_pitcher", "TBD"),
-                                  g.get("home_ERA"), g.get("home_WHIP"), g.get("home_K9"))
-        away_sp = today_sp_stats(g.get("away_probable_pitcher", "TBD"),
-                                  g.get("away_ERA"), g.get("away_WHIP"), g.get("away_K9"))
+        home_sp = today_sp_stats(
+            g.get("home_probable_pitcher", "TBD"),
+            g.get("home_ERA"),
+            g.get("home_WHIP"),
+            g.get("home_K9"),
+        )
+        away_sp = today_sp_stats(
+            g.get("away_probable_pitcher", "TBD"),
+            g.get("away_ERA"),
+            g.get("away_WHIP"),
+            g.get("away_K9"),
+        )
         rest_home = today_bullpen_fatigue(g["hometeam"], today_ts)
         rest_away = today_bullpen_fatigue(g["visteam"], today_ts)
-        sp_rows.append({
-            "game_id": g["game_id"],
-            "home_sp_ERA": home_sp["sp_ERA"], "home_sp_WHIP": home_sp["sp_WHIP"], "home_sp_K9": home_sp["sp_K9"],
-            "away_sp_ERA": away_sp["sp_ERA"], "away_sp_WHIP": away_sp["sp_WHIP"], "away_sp_K9": away_sp["sp_K9"],
-            "home_sp_throws_L": home_sp["sp_throws_L"], "away_sp_throws_L": away_sp["sp_throws_L"],
-            "home_bullpen_ip_3d": rest_home[0], "home_pen_arms_3d": rest_home[1],
-            "away_bullpen_ip_3d": rest_away[0], "away_pen_arms_3d": rest_away[1],
-        })
+        sp_rows.append(
+            {
+                "game_id": g["game_id"],
+                "home_sp_ERA": home_sp["sp_ERA"],
+                "home_sp_WHIP": home_sp["sp_WHIP"],
+                "home_sp_K9": home_sp["sp_K9"],
+                "away_sp_ERA": away_sp["sp_ERA"],
+                "away_sp_WHIP": away_sp["sp_WHIP"],
+                "away_sp_K9": away_sp["sp_K9"],
+                "home_sp_throws_L": home_sp["sp_throws_L"],
+                "away_sp_throws_L": away_sp["sp_throws_L"],
+                "home_bullpen_ip_3d": rest_home[0],
+                "home_pen_arms_3d": rest_home[1],
+                "away_bullpen_ip_3d": rest_away[0],
+                "away_pen_arms_3d": rest_away[1],
+            }
+        )
     sp_df = pd.DataFrame(sp_rows)
     feat = feat.merge(sp_df, on="game_id", how="left")
     feat["sp_ERA_gap"] = feat["away_sp_ERA"] - feat["home_sp_ERA"]
@@ -528,9 +617,14 @@ def build_todays_features(schedule: pd.DataFrame, odds: pd.DataFrame,
     feat["is_day"] = 0.0  # game_time not parsed to day/night here; neutral default
     weather_feats = feat.apply(
         lambda g: today_weather_features(
-            g.get("temp_f"), g.get("wind_mph"), g.get("wind_dir_deg"),
-            bool(g.get("is_dome", False)), g.get("precip_prob_pct"),
-        ), axis=1, result_type="expand",
+            g.get("temp_f"),
+            g.get("wind_mph"),
+            g.get("wind_dir_deg"),
+            bool(g.get("is_dome", False)),
+            g.get("precip_prob_pct"),
+        ),
+        axis=1,
+        result_type="expand",
     )
     feat = pd.concat([feat, weather_feats], axis=1)
 
@@ -555,6 +649,7 @@ def build_todays_features(schedule: pd.DataFrame, odds: pd.DataFrame,
 
 if __name__ == "__main__":
     import warnings
+
     warnings.filterwarnings("ignore")
     import datetime as _dt
 

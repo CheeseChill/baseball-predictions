@@ -8,8 +8,8 @@ sys.modules.setdefault("statsapi", types.ModuleType("statsapi"))
 
 from src.models.run_distribution_model import (
     RUN_DIST_FEATURES,
-    predict_game,
     over_prob_at_line,
+    predict_game,
 )
 
 
@@ -75,6 +75,4 @@ def test_predict_game_falls_back_to_exp_total_when_posted_missing_per_row():
     preds_exp_only = predict_game(feats, total_line_col="exp_total")
     # Dòng index 1 (posted_total NaN) phải fallback về đúng công thức dùng
     # exp_total[1] -> khớp với chạy hoàn toàn bằng exp_total.
-    assert np.isclose(
-        preds["pred_over_prob"].values[1], preds_exp_only["pred_over_prob"].values[1]
-    )
+    assert np.isclose(preds["pred_over_prob"].values[1], preds_exp_only["pred_over_prob"].values[1])

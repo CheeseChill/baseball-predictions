@@ -1313,7 +1313,9 @@ def fip_sp_features(min_year: int, max_year: int) -> pd.DataFrame:
     warmup = max(min_year - 1, 2015)
     p_all = pd.read_parquet(_RETRO / "pitching.parquet")
     p_all["season"] = pd.to_numeric(p_all["date"].astype(str).str[:4], errors="coerce")
-    p_all = p_all[(p_all["season"] >= warmup) & (p_all["season"] <= max_year) & (p_all["p_gs"] == 1.0)].copy()
+    p_all = p_all[
+        (p_all["season"] >= warmup) & (p_all["season"] <= max_year) & (p_all["p_gs"] == 1.0)
+    ].copy()
     for col in ("p_ipouts", "p_hr", "p_w", "p_iw", "p_k", "p_hbp"):
         p_all[col] = pd.to_numeric(p_all[col], errors="coerce").fillna(0)
     p_all["ip"] = p_all["p_ipouts"] / 3
