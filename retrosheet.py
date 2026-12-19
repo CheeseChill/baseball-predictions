@@ -7,13 +7,349 @@ and exposes clean DataFrames for dashboard consumption.
 from __future__ import annotations
 
 import datetime
+import re
+import warnings
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import pandas as pd
+import pyarrow.parquet as pq
 
 RAW_DIR = Path(__file__).parent / "data_files" / "retrosheet"
 MODERN_START = 2020  # default cutoff year
+HISTORICAL_START = 2000  # earliest supported Retrosheet season
+_GID_PATTERN = re.compile(r"^[A-Z]{3}(\d{8})\d$")
+
+_WARNED_FUTURE_RANGES: set[tuple[str, int, int]] = set()
+_VALIDATION_CACHE: dict[tuple, None] = {}
+
+
+class SeasonCoverageError(ValueError):
+    """Raised when requested seasons fall outside coverage or fail integrity checks."""
+
+
+def clear_validation_cache() -> None:
+    """Clear cached season validation results."""
+    _VALIDATION_CACHE.clear()
+
+
+def _file_signature(path: Path) -> tuple[str, int, int] | None:
+    if not path.exists():
+        return None
+    stat = path.stat()
+    return (str(path.resolve()), stat.st_size, stat.st_mtime_ns)
+
+
+def _warn_future_once(loader_name: str, req_min: int, req_max: int, message: str) -> None:
+    key = (loader_name, req_min, req_max)
+    if key in _WARNED_FUTURE_RANGES:
+        return
+    _WARNED_FUTURE_RANGES.add(key)
+    warnings.warn(message, UserWarning, stacklevel=3)
+
+
+def available_seasons() -> list[int]:
+    """Return sorted seasons available in historical and current gameinfo parquet files."""
+    gi_primary = RAW_DIR / "gameinfo.parquet"
+    if not gi_primary.exists():
+        raise SeasonCoverageError(f"Missing required table 'gameinfo': {gi_primary}")
+    seasons: set[int] = set()
+    for path in (gi_primary, RAW_DIR / "gameinfo_current.parquet"):
+        if not path.exists():
+            continue
+        col_names = pq.read_schema(path).names
+        if "season" not in col_names:
+            raise SeasonCoverageError(f"Missing required column 'season' in {path}")
+        s = pd.to_numeric(pd.read_parquet(path, columns=["season"])["season"], errors="coerce")
+        seasons.update(int(v) for v in s.dropna().unique())
+    if not seasons:
+        raise SeasonCoverageError(f"No valid seasons found in gameinfo files under {RAW_DIR}")
+    return sorted(seasons)
+
+
+def latest_available_season() -> int:
+    """Return latest season present in gameinfo parquet files (independent of system clock)."""
+    return available_seasons()[-1]
+
+
+def _resolve_season_bounds(
+    loader_name: str, min_year: int, max_year: int
+) -> Optional[tuple[int, int]]:
+    """Validate and clamp requested [min_year, max_year] against available data.
+
+    Returns None when the requested range should yield a schema-preserving empty DataFrame.
+    """
+    if min_year < HISTORICAL_START:
+        raise SeasonCoverageError(
+            f"{loader_name}: requested season {min_year} is below minimum supported "
+            f"historical season {HISTORICAL_START}."
+        )
+    if min_year > max_year:
+        return None
+    latest = latest_available_season()
+    if min_year > latest:
+        _warn_future_once(
+            loader_name,
+            min_year,
+            max_year,
+            f"{loader_name}: requested season range {min_year}-{max_year} starts after "
+            f"latest available season {latest}; returning empty DataFrame.",
+        )
+        return None
+    if max_year > latest:
+        _warn_future_once(
+            loader_name,
+            min_year,
+            max_year,
+            f"{loader_name}: requested upper bound {max_year} exceeds latest available "
+            f"season {latest}; clamping to {latest}.",
+        )
+        return (min_year, latest)
+    return (min_year, max_year)
+
+
+def _read_table_for_validation(
+    primary: Path,
+    supplement: Path,
+    columns: list[str],
+    *,
+    table_name: str,
+    fallback_fn: Optional[Callable[[], pd.DataFrame]] = None,
+) -> pd.DataFrame:
+    if not primary.exists():
+        raise SeasonCoverageError(f"Missing required table '{table_name}': {primary}")
+    primary_cols = pq.read_schema(primary).names
+    missing = [c for c in columns if c not in primary_cols]
+    if missing:
+        raise SeasonCoverageError(
+            f"Missing required column(s) {missing} in table '{table_name}': {primary}"
+        )
+    hist = pd.read_parquet(primary, columns=columns)
+    for col in hist.select_dtypes("category").columns.tolist():
+        hist[col] = hist[col].astype(object)
+    hist["_is_current"] = False
+
+    supp_df: Optional[pd.DataFrame] = None
+    if supplement.exists():
+        supp_cols = pq.read_schema(supplement).names
+        missing_supp = [c for c in columns if c not in supp_cols]
+        if missing_supp:
+            raise SeasonCoverageError(
+                f"Missing required column(s) {missing_supp} in current table "
+                f"'{table_name}': {supplement}"
+            )
+        supp_df = pd.read_parquet(supplement, columns=columns)
+        for col in supp_df.select_dtypes("category").columns.tolist():
+            supp_df[col] = supp_df[col].astype(object)
+    elif fallback_fn is not None:
+        raw_supp = fallback_fn()
+        if not raw_supp.empty:
+            missing_fb = [c for c in columns if c not in raw_supp.columns]
+            if missing_fb:
+                raise SeasonCoverageError(
+                    f"Missing required column(s) {missing_fb} in supplement fallback "
+                    f"for table '{table_name}'."
+                )
+            supp_df = raw_supp[columns].copy()
+            for col in supp_df.select_dtypes("category").columns.tolist():
+                supp_df[col] = supp_df[col].astype(object)
+
+    if supp_df is not None and not supp_df.empty:
+        supp_df["_is_current"] = True
+        return pd.concat([hist, supp_df], ignore_index=True)
+    return hist
+
+
+def validate_season_coverage(min_year: int, max_year: int) -> None:
+    """Validate integrity of requested [min_year, max_year] seasons across Retrosheet tables.
+
+    Historical rows enforce hard run cross-checks; current/supplement rows only warn.
+    Results are cached using resolved file path, size, and mtime_ns.
+    """
+    gi_p, gi_c = RAW_DIR / "gameinfo.parquet", RAW_DIR / "gameinfo_current.parquet"
+    ts_p, ts_c = RAW_DIR / "teamstats.parquet", RAW_DIR / "teamstats_current.parquet"
+    bat_p, bat_c = RAW_DIR / "batting.parquet", RAW_DIR / "batting_current.parquet"
+    pit_p, pit_c = RAW_DIR / "pitching.parquet", RAW_DIR / "pitching_current.parquet"
+
+    cache_key = (
+        min_year,
+        max_year,
+        _file_signature(gi_p),
+        _file_signature(gi_c),
+        _file_signature(ts_p),
+        _file_signature(ts_c),
+        _file_signature(bat_p),
+        _file_signature(bat_c),
+        _file_signature(pit_p),
+        _file_signature(pit_c),
+    )
+    if cache_key in _VALIDATION_CACHE:
+        return
+
+    gi = _read_table_for_validation(
+        gi_p,
+        gi_c,
+        ["gid", "date", "season", "vruns", "hruns"],
+        table_name="gameinfo",
+    )
+    gi["season"] = pd.to_numeric(gi["season"], errors="coerce")
+    gi = gi[(gi["season"] >= min_year) & (gi["season"] <= max_year)].copy()
+
+    ts = _read_table_for_validation(
+        ts_p,
+        ts_c,
+        ["gid", "date", "b_r", "p_r"],
+        table_name="teamstats",
+        fallback_fn=_teamstats_from_supplements,
+    )
+
+    def _fast_season(series: pd.Series) -> pd.Series:
+        if pd.api.types.is_integer_dtype(series):
+            return series // 10000
+        return _extract_year(series)
+
+    ts["_season"] = _fast_season(ts["date"])
+    ts = ts[(ts["_season"] >= min_year) & (ts["_season"] <= max_year)].copy()
+
+    bat = _read_table_for_validation(
+        bat_p,
+        bat_c,
+        ["gid", "date", "b_r"],
+        table_name="batting",
+    )
+    bat["_season"] = _fast_season(bat["date"])
+    bat = bat[(bat["_season"] >= min_year) & (bat["_season"] <= max_year)].copy()
+
+    pit = _read_table_for_validation(
+        pit_p,
+        pit_c,
+        ["gid", "date", "p_r"],
+        table_name="pitching",
+    )
+    pit["_season"] = _fast_season(pit["date"])
+    pit = pit[(pit["_season"] >= min_year) & (pit["_season"] <= max_year)].copy()
+
+    # 1. Duplicate GIDs in gameinfo
+    dup_mask = gi["gid"].duplicated(keep=False)
+    if dup_mask.any():
+        bad = gi.loc[dup_mask, ["season", "gid"]].head(5).to_dict("records")
+        raise SeasonCoverageError(
+            f"seasons={min_year}-{max_year} check=duplicate_gid expected=0 "
+            f"actual={int(dup_mask.sum())} sample={bad}"
+        )
+
+    # 2. Malformed GIDs in gameinfo
+    gid_str = gi["gid"].astype(str)
+    bad_gid_mask = ~gid_str.str.match(_GID_PATTERN)
+    if bad_gid_mask.any():
+        bad = gid_str[bad_gid_mask].head(5).tolist()
+        raise SeasonCoverageError(
+            f"seasons={min_year}-{max_year} check=malformed_gid expected=0 "
+            f"actual={int(bad_gid_mask.sum())} sample={bad}"
+        )
+
+    # 3. GID season/date agreement with season/date
+    if not gi.empty:
+        ext_date = gid_str.str[3:11]
+        gi_date = _parse_retrodate(gi["date"]).dt.strftime("%Y%m%d")
+        date_mm = ext_date != gi_date
+        if date_mm.any():
+            bad_season = int(gi.loc[date_mm, "season"].iloc[0])
+            raise SeasonCoverageError(
+                f"season={bad_season} check=gid_date_mismatch expected=0 "
+                f"actual={int(date_mm.sum())} "
+                f"sample_gid={gid_str[date_mm].iloc[0]}"
+            )
+        ext_season = pd.to_numeric(ext_date.str[:4], errors="coerce")
+        season_mm = ext_season != gi["season"]
+        if season_mm.any():
+            bad_season = int(gi.loc[season_mm, "season"].iloc[0])
+            raise SeasonCoverageError(
+                f"season={bad_season} check=gid_season_mismatch expected=0 "
+                f"actual={int(season_mm.sum())} "
+                f"sample_gid={gid_str[season_mm].iloc[0]}"
+            )
+
+    # 4. GID sets agree across gameinfo, teamstats, batting, pitching
+    g_gi = set(gi["gid"].astype(str))
+    for name, frame in (("teamstats", ts), ("batting", bat), ("pitching", pit)):
+        g_other = set(frame["gid"].astype(str))
+        if g_gi != g_other:
+            missing_in_other = len(g_gi - g_other)
+            extra_in_other = len(g_other - g_gi)
+            raise SeasonCoverageError(
+                f"seasons={min_year}-{max_year} check=gid_set_parity[{name}] "
+                f"expected={len(g_gi)} actual={len(g_other)} "
+                f"missing={missing_in_other} extra={extra_in_other}"
+            )
+
+    # 5. Exactly two teamstats rows per game
+    if not ts.empty:
+        ts_counts = ts.groupby("gid", observed=True).size()
+        bad_counts = ts_counts[ts_counts != 2]
+        if not bad_counts.empty:
+            sample_gid = str(bad_counts.index[0])
+            raise SeasonCoverageError(
+                f"seasons={min_year}-{max_year} check=teamstats_rows_per_game "
+                f"expected=2 actual={int(bad_counts.iloc[0])} "
+                f"bad_games={len(bad_counts)} sample_gid={sample_gid}"
+            )
+
+    # 6. Run cross-checks (hard for historical, warning-only for current/supplement)
+    if not gi.empty:
+        gi_idx = gi.assign(
+            _gid=gi["gid"].astype(str),
+            _tot=pd.to_numeric(gi["vruns"], errors="coerce")
+            + pd.to_numeric(gi["hruns"], errors="coerce"),
+        ).set_index("_gid")
+
+        checks = [
+            ("teamstats.b_r", ts, "b_r"),
+            ("teamstats.p_r", ts, "p_r"),
+            ("batting.b_r", bat, "b_r"),
+            ("pitching.p_r", pit, "p_r"),
+        ]
+        for label, frame, col in checks:
+            f_gid = frame["gid"].astype(str)
+            f_vals = pd.to_numeric(frame[col], errors="coerce")
+            sums = f_vals.groupby(f_gid, observed=True).sum()
+            is_curr_src = frame["_is_current"].groupby(f_gid, observed=True).any()
+            aligned_sum = sums.reindex(gi_idx.index)
+            diff = (gi_idx["_tot"] - aligned_sum).abs()
+            mm_mask = diff.isna() | (diff > 1e-9)
+            if not mm_mask.any():
+                continue
+            mm_gids = gi_idx.index[mm_mask]
+            is_curr_game = gi_idx.loc[mm_gids, "_is_current"] | is_curr_src.reindex(
+                mm_gids, fill_value=False
+            )
+            hist_gids = mm_gids[~is_curr_game]
+            if len(hist_gids) > 0:
+                sample = str(hist_gids[0])
+                season = int(gi_idx.loc[sample, "season"])
+                expected = gi_idx.loc[sample, "_tot"]
+                actual = aligned_sum.loc[sample]
+                raise SeasonCoverageError(
+                    f"season={season} check=run_crosscheck[{label}] "
+                    f"expected={expected} actual={actual} "
+                    f"mismatched_games={len(hist_gids)} sample_gid={sample}"
+                )
+            curr_gids = mm_gids[is_curr_game]
+            if len(curr_gids) > 0:
+                sample = str(curr_gids[0])
+                season = int(gi_idx.loc[sample, "season"])
+                expected = gi_idx.loc[sample, "_tot"]
+                actual = aligned_sum.loc[sample]
+                warnings.warn(
+                    f"Current-season run mismatch in season={season} check={label}: "
+                    f"expected={expected} actual={actual} "
+                    f"mismatched_games={len(curr_gids)} sample_gid={sample}",
+                    UserWarning,
+                    stacklevel=3,
+                )
+
+    _VALIDATION_CACHE[cache_key] = None
+
 
 # ---------------------------------------------------------------------------
 # Team name lookup (Retrosheet 3-letter codes → full franchise names)
@@ -55,7 +391,6 @@ TEAM_NAMES: dict[str, str] = {
     "FLO": "Marlins",
     "CAL": "Angels",
     "TBD": "Rays",
-    "MIL": "Brewers",
 }
 
 
@@ -103,7 +438,12 @@ def load_gameinfo(
     Loads gameinfo.csv and returns one row per game with key fields.
     Filters to regular-season games within [min_year, max_year].
     """
-    min_year = max(min_year, MODERN_START)
+    bounds = _resolve_season_bounds("load_gameinfo", min_year, max_year)
+    if bounds is not None:
+        min_year, max_year = bounds
+        validate_season_coverage(min_year, max_year)
+    else:
+        min_year, max_year = 1, 0
     df = _read_with_supplement(RAW_DIR / "gameinfo.parquet", RAW_DIR / "gameinfo_current.parquet")
     df["season"] = pd.to_numeric(df["season"], errors="coerce")
     df = df[(df["season"] >= min_year) & (df["season"] <= max_year)]
@@ -242,7 +582,12 @@ def load_teamstats(
     and computes derived rate stats (BA, OBP, SLG, OPS, ERA, WHIP, etc.).
     Returns one row per team per game.
     """
-    min_year = max(min_year, MODERN_START)
+    bounds = _resolve_season_bounds("load_teamstats", min_year, max_year)
+    if bounds is not None:
+        min_year, max_year = bounds
+        validate_season_coverage(min_year, max_year)
+    else:
+        min_year, max_year = 1, 0
     df = _read_with_supplement(RAW_DIR / "teamstats.parquet", RAW_DIR / "teamstats_current.parquet")
     # If teamstats_current.parquet hasn't been built yet, fall back to aggregating
     # from the individual batting/pitching current supplements.
@@ -330,7 +675,12 @@ _BAT_COLS = [
 def load_batting(
     min_year: int = MODERN_START, max_year: int = datetime.date.today().year
 ) -> pd.DataFrame:
-    min_year = max(min_year, MODERN_START)
+    bounds = _resolve_season_bounds("load_batting", min_year, max_year)
+    if bounds is not None:
+        min_year, max_year = bounds
+        validate_season_coverage(min_year, max_year)
+    else:
+        min_year, max_year = 1, 0
     df = _read_with_supplement(RAW_DIR / "batting.parquet", RAW_DIR / "batting_current.parquet")
     cols = [c for c in _BAT_COLS if c in df.columns]
     df["date"] = _parse_retrodate(df["date"])
@@ -386,7 +736,12 @@ _PITCH_COLS = [
 def load_pitching(
     min_year: int = MODERN_START, max_year: int = datetime.date.today().year
 ) -> pd.DataFrame:
-    min_year = max(min_year, MODERN_START)
+    bounds = _resolve_season_bounds("load_pitching", min_year, max_year)
+    if bounds is not None:
+        min_year, max_year = bounds
+        validate_season_coverage(min_year, max_year)
+    else:
+        min_year, max_year = 1, 0
     df = _read_with_supplement(RAW_DIR / "pitching.parquet", RAW_DIR / "pitching_current.parquet")
     cols = [c for c in _PITCH_COLS if c in df.columns]
     df["date"] = _parse_retrodate(df["date"])
@@ -429,7 +784,11 @@ def load_pitching(
 def load_players(
     min_year: int = MODERN_START, max_year: int = datetime.date.today().year
 ) -> pd.DataFrame:
-    min_year = max(min_year, MODERN_START)
+    bounds = _resolve_season_bounds("load_players", min_year, max_year)
+    if bounds is not None:
+        min_year, max_year = bounds
+    else:
+        min_year, max_year = 1, 0
     df = _read_with_supplement(
         RAW_DIR / "allplayers.parquet", RAW_DIR / "allplayers_current.parquet"
     )
@@ -699,9 +1058,7 @@ def expanding_team_stats(
     prior_season_stats["season"] = prior_season_stats["season"] + 1
     prior_season_stats = prior_season_stats.rename(
         columns={
-            c: f"{c}_prevseason"
-            for c in prior_season_stats.columns
-            if c not in ("season", "team")
+            c: f"{c}_prevseason" for c in prior_season_stats.columns if c not in ("season", "team")
         }
     )
 

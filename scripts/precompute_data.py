@@ -30,7 +30,7 @@ from retrosheet import (
     season_team_pitching,
 )
 
-MIN_YEAR = 2000
+MIN_YEAR = 2020
 MAX_YEAR = datetime.date.today().year
 
 
